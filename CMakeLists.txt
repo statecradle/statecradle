@@ -14,11 +14,6 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # --- libdatachannel: WebRTC data channels, no media stack ---
-# NO_MEDIA drops the entire SRTP/RTP/audio-video pipeline -- we only need
-# reliable/unreliable data channels, never audio or video, so there is no
-# reason to build or ship that code. USE_NICE stays OFF, which keeps the
-# ICE implementation as libjuice (a small from-scratch library by the same
-# author) instead of libnice, which would drag in GLib/GStreamer.
 include(FetchContent)
 set(NO_MEDIA ON CACHE BOOL "" FORCE)
 set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
@@ -35,23 +30,43 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(libdatachannel)
 
-# Core library: the tick scheduler, transport, and (soon) simulation/entity
-# code. Kept separate from the executable so tests and future tools (replay
-# viewer, headless benchmarks) can link against it directly.
+# nlohmann/json: fetched as the single-header release asset rather than the
+# whole repository -- the signaling protocol needs json.hpp, not the test
+# suite or the amalgamation tooling that comes with a full clone.
+set(NLOHMANN_JSON_DIR "${CMAKE_BINARY_DIR}/_fetched/nlohmann_json")
+set(NLOHMANN_JSON_HEADER "${NLOHMANN_JSON_DIR}/nlohmann/json.hpp")
+if(NOT EXISTS "${NLOHMANN_JSON_HEADER}")
+    file(DOWNLOAD
+        "https://github.com/nlohmann/json/releases/download/v3.12.0/json.hpp"
+        "${NLOHMANN_JSON_HEADER}"
+        SHOW_PROGRESS
+        TLS_VERIFY ON
+    )
+endif()
+add_library(nlohmann_json INTERFACE)
+target_include_directories(nlohmann_json INTERFACE "${NLOHMANN_JSON_DIR}")
+
 add_library(statecradle_core
     src/tick_scheduler.cpp
     src/rtc_transport.cpp
+    src/signaling_server.cpp
 )
 target_include_directories(statecradle_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
-target_link_libraries(statecradle_core PUBLIC LibDataChannel::LibDataChannel)
+target_link_libraries(statecradle_core PUBLIC
+    LibDataChannel::LibDataChannel
+    nlohmann_json
+)
 target_compile_options(statecradle_core PRIVATE
     -Wall -Wextra -Wpedantic
 )
 
 add_executable(statecradle_server src/main.cpp)
 target_link_libraries(statecradle_server PRIVATE statecradle_core)
+
+add_executable(dev_client tools/dev_client.cpp)
+target_link_libraries(dev_client PRIVATE statecradle_core)
 
 enable_testing()
 add_subdirectory(tests)

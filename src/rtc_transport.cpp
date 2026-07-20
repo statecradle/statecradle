@@ -1,5 +1,8 @@
 #include "statecradle/rtc_transport.hpp"
 
+#include <atomic>
+#include <utility>
+
 namespace statecradle {
 
 RtcTransport::RtcTransport(rtc::Configuration config) : config_(std::move(config)) {}
@@ -28,13 +31,21 @@ SessionId RtcTransport::create_session() {
         signaling_out_(id, std::move(msg));
     });
 
-    pc->onStateChange([this, id](rtc::PeerConnection::State state) {
+    // A teardown can transition through more than one of Disconnected /
+    // Failed / Closed on its way down; without a guard we'd emit a
+    // Disconnected event once per state transition instead of once per
+    // session, which is exactly the duplicate-event bug testing caught.
+    auto disconnected_sent = std::make_shared<std::atomic<bool>>(false);
+
+    pc->onStateChange([this, id, disconnected_sent](rtc::PeerConnection::State state) {
         if (state == rtc::PeerConnection::State::Connected) {
             push_event({id, TransportEventType::Connected, {}});
         } else if (state == rtc::PeerConnection::State::Disconnected ||
                    state == rtc::PeerConnection::State::Failed ||
                    state == rtc::PeerConnection::State::Closed) {
-            push_event({id, TransportEventType::Disconnected, {}});
+            if (!disconnected_sent->exchange(true)) {
+                push_event({id, TransportEventType::Disconnected, {}});
+            }
         }
     });
 
@@ -48,9 +59,6 @@ SessionId RtcTransport::create_session() {
             if (std::holds_alternative<std::string>(msg)) {
                 push_event({id, TransportEventType::Message, std::get<std::string>(msg)});
             }
-            // Binary variant intentionally ignored for now -- the wire
-            // format (binary vs. JSON-over-text) gets decided once the
-            // entity/state model exists to serialize.
         });
 
         std::lock_guard<std::mutex> lock(sessions_mutex_);

@@ -1,53 +1,84 @@
+#include "statecradle/rtc_transport.hpp"
+#include "statecradle/signaling_server.hpp"
 #include "statecradle/tick_scheduler.hpp"
+
+#include <rtc/rtc.hpp>
 
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
 std::sig_atomic_t g_should_stop = 0;
+void handle_signal(int) { g_should_stop = 1; }
 
-void handle_sigint(int) { g_should_stop = 1; }
+std::uint16_t signaling_port_from_env() {
+    if (const char* env = std::getenv("STATECRADLE_PORT")) {
+        return static_cast<std::uint16_t>(std::atoi(env));
+    }
+    return 8080;
+}
+
+std::string bind_address_from_env() {
+    if (const char* env = std::getenv("STATECRADLE_BIND_ADDRESS")) {
+        return env;
+    }
+    return "0.0.0.0"; // all interfaces -- override for local-only testing
+                       // on a host where this somehow doesn't work
+}
 
 } // namespace
 
-int main(int argc, char** argv) {
-    std::signal(SIGINT, handle_sigint);
-    std::signal(SIGTERM, handle_sigint);
+int main() {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    rtc::InitLogger(rtc::LogLevel::Warning);
 
     constexpr double kTickRateHz = 60.0;
-    constexpr auto kTickRateInt = static_cast<std::uint64_t>(kTickRateHz);
+    const std::uint16_t port = signaling_port_from_env();
+    const std::string bind_address = bind_address_from_env();
 
-    // Demo run length: stop automatically after 3 simulated seconds, unless
-    // interrupted first. Real deployments run until SIGTERM/SIGINT.
-    constexpr double kDemoDurationSec = 3.0;
-    constexpr std::uint64_t kDemoTickLimit =
-        static_cast<std::uint64_t>(kDemoDurationSec * kTickRateHz);
+    statecradle::RtcTransport transport;
+    statecradle::SignalingServer signaling(transport, port, bind_address);
 
-    std::puts("statecradle -- tick scheduler smoke test");
-    std::printf("tick rate: %.0f Hz | fixed dt: %.6f s\n", kTickRateHz,
-                1.0 / kTickRateHz);
+    std::printf("statecradle listening for signaling on ws://%s:%u\n",
+                bind_address.c_str(), signaling.port());
+    std::printf("tick rate: %.0f Hz\n", kTickRateHz);
 
     statecradle::TickScheduler scheduler(
-        kTickRateHz, [](const statecradle::TickContext& ctx) {
-            // Placeholder world step. Real entity/physics updates plug in
-            // here in the next pass -- this callback is the seam where the
-            // simulation layer attaches to the scheduler.
-            if (ctx.tick_index % kTickRateInt == 0) {
-                std::printf("tick %6llu | sim_time %.3fs\n",
-                            static_cast<unsigned long long>(ctx.tick_index),
-                            ctx.sim_time);
+        kTickRateHz, [&](const statecradle::TickContext& ctx) {
+            // Placeholder world step: log transport events for now. The
+            // entity/world state model that actually reacts to these
+            // (movement deltas, actions, etc.) is the next piece to land --
+            // this callback is the seam it plugs into.
+            for (auto& ev : transport.drain_events()) {
+                switch (ev.type) {
+                case statecradle::TransportEventType::Connected:
+                    std::printf("[tick %llu] session %llu connected\n",
+                                static_cast<unsigned long long>(ctx.tick_index),
+                                static_cast<unsigned long long>(ev.session_id));
+                    break;
+                case statecradle::TransportEventType::Disconnected:
+                    std::printf("[tick %llu] session %llu disconnected\n",
+                                static_cast<unsigned long long>(ctx.tick_index),
+                                static_cast<unsigned long long>(ev.session_id));
+                    break;
+                case statecradle::TransportEventType::Message:
+                    std::printf("[tick %llu] session %llu sent: %s\n",
+                                static_cast<unsigned long long>(ctx.tick_index),
+                                static_cast<unsigned long long>(ev.session_id),
+                                ev.data.c_str());
+                    break;
+                }
             }
         });
 
-    scheduler.run([&]() {
-        return g_should_stop != 0 || scheduler.tick_count() >= kDemoTickLimit;
-    });
+    scheduler.run([]() { return g_should_stop != 0; });
 
-    std::printf("stopped after %llu ticks (%.3f simulated seconds)\n",
-                static_cast<unsigned long long>(scheduler.tick_count()),
-                static_cast<double>(scheduler.tick_count()) / kTickRateHz);
-
+    std::printf("shutting down after %llu ticks\n",
+                static_cast<unsigned long long>(scheduler.tick_count()));
     return 0;
 }
