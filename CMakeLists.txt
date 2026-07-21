@@ -50,6 +50,7 @@ add_library(statecradle_core
     src/tick_scheduler.cpp
     src/rtc_transport.cpp
     src/signaling_server.cpp
+    src/world.cpp
 )
 target_include_directories(statecradle_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

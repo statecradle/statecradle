@@ -2,9 +2,9 @@
 // client role for manual testing: connect to a running statecradle_server
 // over a real WebSocket (a separate OS process, real loopback TCP, not an
 // in-process stand-in like the unit tests use), negotiate a real WebRTC
-// data channel, and send one message. Useful for confirming the signaling
-// server works against something that isn't itself before wiring up an
-// actual browser client.
+// data channel, send a movement input, and print state broadcasts as they
+// arrive -- enough to see an entity actually move over the wire before
+// wiring up an actual browser client.
 #include <rtc/rtc.hpp>
 
 #include <atomic>
@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> signaling_open{false};
     std::atomic<bool> channel_open{false};
-    std::atomic<bool> message_sent{false};
+    std::atomic<int> state_messages_received{0};
 
     signaling->onOpen([&]() {
         std::printf("signaling connected to %s\n", url.c_str());
@@ -40,9 +40,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "signaling error: %s\n", err.c_str());
     });
 
-    // Forward whatever the server sends back (answer, trickled candidates)
-    // into the local PeerConnection -- the client-side mirror of what
-    // SignalingServer does on the server side.
     signaling->onMessage([&](rtc::message_variant data) {
         if (!std::holds_alternative<std::string>(data)) return;
         json parsed = json::parse(std::get<std::string>(data));
@@ -57,7 +54,7 @@ int main(int argc, char** argv) {
 
     pc->onLocalDescription([&](rtc::Description desc) {
         json j;
-        j["type"] = desc.typeString(); // "offer"
+        j["type"] = desc.typeString();
         j["sdp"] = std::string(desc);
         signaling->send(j.dump());
     });
@@ -81,28 +78,45 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Only now create the data channel -- this is what triggers offer
-    // generation, and the offer has to have somewhere to go.
     auto dc = pc->createDataChannel("statecradle-dev-client");
     dc->onOpen([&]() {
         channel_open = true;
-        std::puts("data channel open, sending test message");
-        dc->send("hello from real client process");
-        message_sent = true;
+        std::puts("data channel open, sending movement input (dx=1, dy=0)");
+        json input;
+        input["type"] = "input";
+        input["dx"] = 1.0;
+        input["dy"] = 0.0;
+        dc->send(input.dump());
+    });
+    dc->onMessage([&](rtc::message_variant data) {
+        if (!std::holds_alternative<std::string>(data)) return;
+        json parsed = json::parse(std::get<std::string>(data));
+        if (parsed.value("type", "") != "state") return;
+
+        ++state_messages_received;
+        std::printf("state @ tick %llu:", parsed.value("tick", 0ULL));
+        for (const auto& e : parsed.value("entities", json::array())) {
+            std::printf(" [entity %llu: x=%.4f y=%.4f]",
+                        e.value("id", 0ULL), e.value("x", 0.0), e.value("y", 0.0));
+        }
+        std::putchar('\n');
     });
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const auto run_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (message_sent) {
-            std::puts("done -- check the server's log for the received message");
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (channel_open && std::chrono::steady_clock::now() > run_until &&
+            state_messages_received > 0) {
+            std::printf("done -- received %d state broadcast(s)\n",
+                        state_messages_received.load());
             return 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     std::fprintf(stderr,
-                 "timed out (signaling_open=%d channel_open=%d) -- is the server running?\n",
-                 signaling_open.load(), channel_open.load());
+                 "timed out (signaling_open=%d channel_open=%d states=%d) -- is the "
+                 "server running?\n",
+                 signaling_open.load(), channel_open.load(), state_messages_received.load());
     return 1;
 }

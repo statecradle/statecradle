@@ -5,3 +5,7 @@ add_test(NAME tick_scheduler COMMAND test_tick_scheduler)
 add_executable(test_transport_tick_integration test_transport_tick_integration.cpp)
 target_link_libraries(test_transport_tick_integration PRIVATE statecradle_core)
 add_test(NAME transport_tick_integration COMMAND test_transport_tick_integration)
+
+add_executable(test_world test_world.cpp)
+target_link_libraries(test_world PRIVATE statecradle_core)
+add_test(NAME world COMMAND test_world)
